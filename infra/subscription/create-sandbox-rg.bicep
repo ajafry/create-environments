@@ -64,13 +64,13 @@ resource sandboxRg 'Microsoft.Resources/resourceGroups@2023-07-01' = {
 // RBAC – Owner role assignment scoped to the resource group
 // ============================================================
 
-resource ownerRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: roleAssignmentName
+module rbac 'rbac.bicep' = {
+  name: 'rbac-${environmentName}'
   scope: sandboxRg
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', ownerRoleDefinitionId)
+  params: {
     principalId: principalId
-    principalType: 'User'
+    roleAssignmentName: roleAssignmentName
+    ownerRoleDefinitionId: ownerRoleDefinitionId
   }
 }
 
@@ -80,4 +80,4 @@ resource ownerRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01
 
 output resourceGroupName string = sandboxRg.name
 output resourceGroupId string = sandboxRg.id
-output roleAssignmentId string = ownerRoleAssignment.id
+output roleAssignmentId string = rbac.outputs.roleAssignmentId
