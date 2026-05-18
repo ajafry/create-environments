@@ -1,0 +1,137 @@
+name: Review Expiring Sandbox Environments
+
+on:
+  # Daily schedule at 06:00 UTC
+  schedule:
+    - cron: '0 6 * * *'
+
+  # Manual execution with configurable threshold
+  workflow_dispatch:
+    inputs:
+      daysThreshold:
+        description: 'Alert on sandboxes expiring within this many days'
+        required: false
+        default: '10'
+        type: string
+      outputFormat:
+        description: 'Output format for the report'
+        required: false
+        default: 'markdown'
+        type: choice
+        options:
+          - markdown
+          - json
+
+permissions:
+  id-token: write   # Required for OIDC authentication
+  contents: read
+
+jobs:
+  review:
+    name: Review Expiring Sandboxes
+    runs-on: ubuntu-latest
+
+    steps:
+      # ----------------------------------------------------------------
+      # Step 1: Checkout repository
+      # ----------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ----------------------------------------------------------------
+      # Step 2: Resolve threshold input
+      # ----------------------------------------------------------------
+      - name: Resolve threshold
+        id: config
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            THRESHOLD="${{ inputs.daysThreshold }}"
+            FORMAT="${{ inputs.outputFormat }}"
+          else
+            THRESHOLD="10"
+            FORMAT="markdown"
+          fi
+          echo "days_threshold=${THRESHOLD}" >> "$GITHUB_OUTPUT"
+          echo "output_format=${FORMAT}"     >> "$GITHUB_OUTPUT"
+          echo "::notice ::Checking for sandboxes expiring within ${THRESHOLD} days."
+
+      # ----------------------------------------------------------------
+      # Step 3: Log in to Azure using OIDC
+      # ----------------------------------------------------------------
+      - name: Log in to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # ----------------------------------------------------------------
+      # Step 4: Run the expiration review script
+      # ----------------------------------------------------------------
+      - name: Review expiring sandboxes
+        id: review
+        shell: bash
+        run: |
+          bash scripts/review-expiring-sandboxes.sh \
+            "${{ steps.config.outputs.days_threshold }}" \
+            "${{ steps.config.outputs.output_format }}"
+
+      # ----------------------------------------------------------------
+      # Step 5: Upload the generated report as a workflow artifact
+      # ----------------------------------------------------------------
+      - name: Upload expiration report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: expiration-report-${{ github.run_number }}
+          path: |
+            expiration-report.md
+            expiration-report.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      # ----------------------------------------------------------------
+      # Step 6: Print a summary to the workflow log
+      # ----------------------------------------------------------------
+      - name: Print report summary
+        if: always()
+        shell: bash
+        run: |
+          echo "============================================================"
+          echo "  SANDBOX EXPIRATION REVIEW COMPLETE"
+          echo "============================================================"
+          echo "  Threshold:  ${{ steps.config.outputs.days_threshold }} days"
+          echo "  Run date:   $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          echo ""
+
+          if [[ -f expiration-report.md ]]; then
+            echo "--- Markdown Report ---"
+            cat expiration-report.md
+          elif [[ -f expiration-report.json ]]; then
+            echo "--- JSON Report ---"
+            cat expiration-report.json
+          else
+            echo "No report file generated (no matching sandboxes found)."
+          fi
+
+          echo "============================================================"
+
+      # ----------------------------------------------------------------
+      # FUTURE: Notification / deletion placeholders
+      # ----------------------------------------------------------------
+      # - name: Send Teams notification (future)
+      #   if: steps.review.outputs.expiring_count > 0
+      #   uses: ...
+      #
+      # - name: Send email alert (future)
+      #   if: steps.review.outputs.expiring_count > 0
+      #   uses: ...
+      #
+      # - name: Delete expired environments (future – requires approval gate)
+      #   if: steps.review.outputs.expired_count > 0
+      #   run: |
+      #     # For each expired RG, run:
+      #     #   az group delete --name <rg-name> --yes --no-wait
+      #     # Ensure an approval/protection gate is in place before enabling.
+      #     echo "Deletion automation not yet enabled."

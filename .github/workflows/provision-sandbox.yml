@@ -1,0 +1,212 @@
+name: Provision Sandbox Environment
+
+on:
+  # Primary trigger: REST API call via repository_dispatch
+  repository_dispatch:
+    types: [create_sandbox]
+
+  # Secondary trigger: manual execution for testing
+  workflow_dispatch:
+    inputs:
+      environmentName:
+        description: 'Short environment name (e.g. contosodemo1)'
+        required: true
+        type: string
+      principalId:
+        description: 'Azure AD Object ID of the sandbox owner'
+        required: true
+        type: string
+      ownerEmail:
+        description: 'Email address of the sandbox owner'
+        required: true
+        type: string
+      costCenter:
+        description: 'Cost centre code (e.g. CC123)'
+        required: true
+        type: string
+      validityDays:
+        description: 'Number of days the sandbox should remain active'
+        required: true
+        default: '30'
+        type: string
+      location:
+        description: 'Azure region (e.g. eastus)'
+        required: true
+        default: 'eastus'
+        type: string
+
+permissions:
+  id-token: write   # Required for OIDC authentication
+  contents: read
+
+jobs:
+  provision:
+    name: Provision Sandbox
+    runs-on: ubuntu-latest
+
+    steps:
+      # ----------------------------------------------------------------
+      # Step 1: Checkout repository
+      # ----------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ----------------------------------------------------------------
+      # Step 2: Resolve inputs (works for both repository_dispatch and
+      #         workflow_dispatch triggers)
+      # ----------------------------------------------------------------
+      - name: Resolve inputs
+        id: inputs
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "repository_dispatch" ]]; then
+            ENVIRONMENT_NAME="${{ github.event.client_payload.environmentName }}"
+            PRINCIPAL_ID="${{ github.event.client_payload.principalId }}"
+            OWNER_EMAIL="${{ github.event.client_payload.ownerEmail }}"
+            COST_CENTER="${{ github.event.client_payload.costCenter }}"
+            VALIDITY_DAYS="${{ github.event.client_payload.validityDays }}"
+            LOCATION="${{ github.event.client_payload.location }}"
+          else
+            ENVIRONMENT_NAME="${{ inputs.environmentName }}"
+            PRINCIPAL_ID="${{ inputs.principalId }}"
+            OWNER_EMAIL="${{ inputs.ownerEmail }}"
+            COST_CENTER="${{ inputs.costCenter }}"
+            VALIDITY_DAYS="${{ inputs.validityDays }}"
+            LOCATION="${{ inputs.location }}"
+          fi
+
+          echo "environment_name=${ENVIRONMENT_NAME}"  >> "$GITHUB_OUTPUT"
+          echo "principal_id=${PRINCIPAL_ID}"          >> "$GITHUB_OUTPUT"
+          echo "owner_email=${OWNER_EMAIL}"            >> "$GITHUB_OUTPUT"
+          echo "cost_center=${COST_CENTER}"            >> "$GITHUB_OUTPUT"
+          echo "validity_days=${VALIDITY_DAYS}"        >> "$GITHUB_OUTPUT"
+          echo "location=${LOCATION}"                  >> "$GITHUB_OUTPUT"
+
+      # ----------------------------------------------------------------
+      # Step 3: Validate required inputs
+      # ----------------------------------------------------------------
+      - name: Validate inputs
+        shell: bash
+        run: |
+          bash scripts/compute-dates.sh validate \
+            "${{ steps.inputs.outputs.environment_name }}" \
+            "${{ steps.inputs.outputs.principal_id }}" \
+            "${{ steps.inputs.outputs.owner_email }}" \
+            "${{ steps.inputs.outputs.cost_center }}" \
+            "${{ steps.inputs.outputs.validity_days }}" \
+            "${{ steps.inputs.outputs.location }}"
+
+      # ----------------------------------------------------------------
+      # Step 4: Compute dates and derive storage account name
+      # ----------------------------------------------------------------
+      - name: Compute dates and storage account name
+        id: dates
+        shell: bash
+        run: |
+          CREATED_ON=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          EXPIRATION_DATE=$(date -u -d "+${{ steps.inputs.outputs.validity_days }} days" +"%Y-%m-%dT%H:%M:%SZ")
+
+          # Storage account name: lowercase alphanumeric, max 24 chars
+          # Strip non-alphanumeric chars from environmentName, prefix with 'st', truncate
+          RAW_NAME=$(echo "${{ steps.inputs.outputs.environment_name }}" | tr -dc '[:alnum:]' | tr '[:upper:]' '[:lower:]')
+          STORAGE_NAME="st${RAW_NAME}"
+          STORAGE_NAME="${STORAGE_NAME:0:24}"
+
+          echo "created_on=${CREATED_ON}"           >> "$GITHUB_OUTPUT"
+          echo "expiration_date=${EXPIRATION_DATE}" >> "$GITHUB_OUTPUT"
+          echo "storage_name=${STORAGE_NAME}"       >> "$GITHUB_OUTPUT"
+
+          echo "::notice ::Environment:    ${{ steps.inputs.outputs.environment_name }}"
+          echo "::notice ::Created on:     ${CREATED_ON}"
+          echo "::notice ::Expires on:     ${EXPIRATION_DATE}"
+          echo "::notice ::Storage acct:   ${STORAGE_NAME}"
+
+      # ----------------------------------------------------------------
+      # Step 5: Log in to Azure using OIDC (no stored secrets)
+      # ----------------------------------------------------------------
+      - name: Log in to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # ----------------------------------------------------------------
+      # Step 6: Deploy Bicep #1 – create resource group and RBAC
+      #         (subscription-scope deployment)
+      # ----------------------------------------------------------------
+      - name: Deploy resource group and RBAC
+        id: rg_deploy
+        shell: bash
+        run: |
+          echo "::group::Deploying resource group and RBAC..."
+
+          DEPLOYMENT_OUTPUT=$(az deployment sub create \
+            --name "sandbox-rg-${{ steps.inputs.outputs.environment_name }}-$(date -u +%s)" \
+            --location "${{ steps.inputs.outputs.location }}" \
+            --template-file infra/subscription/create-sandbox-rg.bicep \
+            --parameters \
+                environmentName="${{ steps.inputs.outputs.environment_name }}" \
+                location="${{ steps.inputs.outputs.location }}" \
+                principalId="${{ steps.inputs.outputs.principal_id }}" \
+                ownerEmail="${{ steps.inputs.outputs.owner_email }}" \
+                costCenter="${{ steps.inputs.outputs.cost_center }}" \
+                createdOn="${{ steps.dates.outputs.created_on }}" \
+                expirationDate="${{ steps.dates.outputs.expiration_date }}" \
+                validityDays=${{ steps.inputs.outputs.validity_days }} \
+            --output json)
+
+          echo "::endgroup::"
+
+          RG_NAME=$(echo "${DEPLOYMENT_OUTPUT}" | jq -r '.properties.outputs.resourceGroupName.value')
+          echo "resource_group_name=${RG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "::notice ::Resource group created: ${RG_NAME}"
+
+      # ----------------------------------------------------------------
+      # Step 7: Deploy Bicep #2 – demo infrastructure inside the RG
+      #         (resource-group-scope deployment)
+      # ----------------------------------------------------------------
+      - name: Deploy demo infrastructure
+        id: infra_deploy
+        shell: bash
+        run: |
+          echo "::group::Deploying demo infrastructure..."
+
+          az deployment group create \
+            --name "sandbox-infra-${{ steps.inputs.outputs.environment_name }}-$(date -u +%s)" \
+            --resource-group "${{ steps.rg_deploy.outputs.resource_group_name }}" \
+            --template-file infra/resourcegroup/deploy-demo-infra.bicep \
+            --parameters \
+                location="${{ steps.inputs.outputs.location }}" \
+                environmentName="${{ steps.inputs.outputs.environment_name }}" \
+                storageAccountName="${{ steps.dates.outputs.storage_name }}" \
+                containerName="sandbox-data" \
+                vnetName="vnet-${{ steps.inputs.outputs.environment_name }}" \
+                addressPrefix="10.0.0.0/16" \
+                subnetName="snet-default" \
+                subnetPrefix="10.0.0.0/24" \
+            --output json
+
+          echo "::endgroup::"
+          echo "::notice ::Demo infrastructure deployed successfully."
+
+      # ----------------------------------------------------------------
+      # Step 8: Output deployment summary
+      # ----------------------------------------------------------------
+      - name: Deployment summary
+        shell: bash
+        run: |
+          echo "============================================================"
+          echo "  SANDBOX PROVISIONING COMPLETE"
+          echo "============================================================"
+          echo "  Environment:      ${{ steps.inputs.outputs.environment_name }}"
+          echo "  Resource Group:   ${{ steps.rg_deploy.outputs.resource_group_name }}"
+          echo "  Location:         ${{ steps.inputs.outputs.location }}"
+          echo "  Owner Email:      ${{ steps.inputs.outputs.owner_email }}"
+          echo "  Principal ID:     ${{ steps.inputs.outputs.principal_id }}"
+          echo "  Cost Centre:      ${{ steps.inputs.outputs.cost_center }}"
+          echo "  Created On:       ${{ steps.dates.outputs.created_on }}"
+          echo "  Expires On:       ${{ steps.dates.outputs.expiration_date }}"
+          echo "  Validity (days):  ${{ steps.inputs.outputs.validity_days }}"
+          echo "  Storage Account:  ${{ steps.dates.outputs.storage_name }}"
+          echo "============================================================"
